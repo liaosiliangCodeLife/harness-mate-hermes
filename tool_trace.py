@@ -15,7 +15,6 @@ import time
 import uuid
 from typing import Any
 
-MAX_STEPS = 30
 TTL_SECONDS = 600
 MAX_OBSERVATION = 300
 MAX_TOOL_INPUT = 500
@@ -23,6 +22,7 @@ MAX_TOOL_INPUT = 500
 _lock = threading.Lock()
 _inflight: dict[str, dict] = {}
 _steps: dict[str, list[dict]] = {}
+_seq: dict[str, int] = {}
 _turn_thread: dict[str, str] = {}
 _current_thread = ""
 _current_turn = ""
@@ -213,6 +213,9 @@ def record_complete(
             step_thread = _current_thread
         if not step_turn:
             step_turn = _current_turn
+        bkey = _bucket_key(step_thread, step_turn)
+        seq = int(_seq.get(bkey) or 0) + 1
+        _seq[bkey] = seq
         step = {
             "id": key or str(uuid.uuid4()),
             "event": "agent_action",
@@ -222,12 +225,11 @@ def record_complete(
             "observation": _serialize_observation(result, bool(is_error)),
             "latency": round(float(duration or 0), 2),
             "created_at": int(time.time()),
+            "seq": seq,
+            "status": 2 if is_error else 1,
         }
         bucket = _bucket(step_thread, step_turn)
         bucket.append(step)
-        overflow = len(bucket) - MAX_STEPS
-        if overflow > 0:
-            del bucket[:overflow]
         return step
 
 
@@ -250,12 +252,14 @@ def drain(thread_id: str = "", turn_id: str = "") -> list[dict]:
             item for item in _steps.pop(key, [])
             if int(item.get("created_at") or 0) >= cutoff
         ]
+        _seq.pop(key, None)
         # 本轮结束：顺手清掉该线程其它旧轮次，避免残留到下一轮
         t = str(thread_id or _current_thread or "").strip()
         if t:
             prefix = f"{t}|"
             for k in [k for k in _steps.keys() if k.startswith(prefix) and k != key]:
                 _steps.pop(k, None)
+                _seq.pop(k, None)
         return kept
 
 
@@ -272,11 +276,14 @@ def reset(thread_id: str = "") -> None:
             prefix = f"{t}|"
             for k in [k for k in _steps.keys() if k.startswith(prefix)]:
                 _steps.pop(k, None)
+                _seq.pop(k, None)
             for u in [u for u, v in _turn_thread.items() if v == t]:
                 _turn_thread.pop(u, None)
         # 空桶是 hook 拿不到线程时的兜底，跨轮残留同样要清
         _steps.pop("", None)
         _steps.pop("|", None)
+        _seq.pop("", None)
+        _seq.pop("|", None)
 
 
 def clear() -> None:
@@ -293,3 +300,4 @@ def clear() -> None:
     with _lock:
         _inflight.clear()
         _steps.clear()
+        _seq.clear()

@@ -2,6 +2,13 @@
 
 > 约定：每次提交前，先在本文件顶部新增一条 `## <版本号> — <YYYY-MM-DD HH:MM>`，列出这次提交里本模块的改动。版本号是平台级的（取 `ui/package.json` 的 `version`），每次提交 +1；改动落在哪个模块，就写进哪个模块的记录。**插件自身的发布版本号另见 `plugin/plugin.yaml` 的 `version`**（对 GitHub Release 用的那个），两份不要混。
 
+## 0.6.24 — 2026-11-28 21:40
+- 工具步骤改为一步一帧：每完成一个工具立即推 1 条 progress（带单调 seq 与显式 status），去掉 30 步快照与 MAX_STEPS 截断
+- done 帧不再回灌 tool_events/agent_thoughts，步骤只走增量帧
+- done 发送失败重试 30 次（500ms），仍失败落盘 pending_done，WS 重连/入站后按 chat+thread 重新解析目标补发
+- 移除运行态心跳（30s heartbeat 帧）
+- 工具失败状态按 is_error / 异常 / error 字段判定
+
 ## 0.6.22 — 2026-11-26 18:05
 - 修复（多图/多附件丢失）：入站附件从「只取 files[0]」改为全量提取（新增 `_extract_inbound_files`，去重、上限 `MAX_INBOUND_FILES=9`），`media_urls`/`media_types` 全部上抛，正文补齐每一个 URL 兜底；实测「正文 + 3 张图」改前只有第 1 张到 Hermes，改后 3 张全到
 - 兼容：`_extract_inbound_file()` 保留为薄封装（取第一个），其余调用点零改动
