@@ -2,6 +2,9 @@
 
 > 约定：每次提交前，先在本文件顶部新增一条 `## <版本号> — <YYYY-MM-DD HH:MM>`，列出这次提交里本模块的改动。版本号是平台级的（取 `ui/package.json` 的 `version`），每次提交 +1；改动落在哪个模块，就写进哪个模块的记录。**插件自身的发布版本号另见 `plugin/plugin.yaml` 的 `version`**（对 GitHub Release 用的那个），两份不要混。
 
+## 0.6.25 — 2026-11-28 22:10
+- 修复：一步一帧改造后日志仍引用已删除的 snap 变量，导致每步抛 NameError（帧已发出但日志刷错误）
+
 ## 0.6.24 — 2026-11-28 21:40
 - 工具步骤改为一步一帧：每完成一个工具立即推 1 条 progress（带单调 seq 与显式 status），去掉 30 步快照与 MAX_STEPS 截断
 - done 帧不再回灌 tool_events/agent_thoughts，步骤只走增量帧

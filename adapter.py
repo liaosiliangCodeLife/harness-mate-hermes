@@ -559,7 +559,7 @@ def _push_tool_progress(step: Dict[str, Any], turn_id: str = "", thread_id: str 
             await inst._send_ws(peer, payload)
 
         asyncio.run_coroutine_threadsafe(_fire(), loop)
-        logger.info("hm progress sent: tid=%s steps=%d peer=%s", thread_id, len(snap), peer)
+        logger.info("hm progress sent: tid=%s steps=1 peer=%s", thread_id, peer)
     except Exception:
         logger.warning("harness_mate 推送工具进度失败", exc_info=True)
 
