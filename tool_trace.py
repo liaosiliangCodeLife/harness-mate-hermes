@@ -164,6 +164,10 @@ def record_start(
     * @return：无
     """
     with _lock:
+        # TTL 清理：post 一直不来的孤儿 inflight（工具被取消/进程异常）最多留 10 分钟
+        cutoff = time.time() - 600
+        for k in [k for k, v in _inflight.items() if float(v.get("started") or 0) < cutoff]:
+            _inflight.pop(k, None)
         _inflight[str(call_id or "")] = {
             "name": name or "tool",
             "thread": str(thread_id or _current_thread or ""),
@@ -181,7 +185,7 @@ def record_complete(
         result: Any,
         thread_id: str = "",
         turn_id: str = "",
-) -> None:
+) -> dict:
     """
     * @Author Leon-liao
     * @Function:
@@ -190,7 +194,7 @@ def record_complete(
     * @Date :2026/10/30 09:10:00
     * @Param:
     call_id: 调用 id；name: 工具名；duration: 耗时秒；is_error: 是否失败；result: 返回值
-    * @return：无
+    * @return：写入的步骤 dict
     """
     key = str(call_id or "")
     with _lock:
