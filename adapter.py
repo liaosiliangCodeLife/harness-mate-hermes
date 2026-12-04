@@ -127,7 +127,7 @@ def _collect_version_info() -> Dict[str, str]:
     return dict(_VERSION_INFO_CACHE)
 
 
-MAX_MESSAGE_LENGTH = 4000
+MAX_MESSAGE_LENGTH = int(os.getenv("HARNESS_MATE_MAX_MESSAGE_LENGTH", "40960"))
 DEDUP_MAX_SIZE = 1000
 RECONNECT_MIN_DELAY = float(os.getenv("HARNESS_MATE_RECONNECT_MIN_DELAY", "1"))
 RECONNECT_MAX_DELAY = float(os.getenv("HARNESS_MATE_RECONNECT_MAX_DELAY", "30"))
@@ -498,6 +498,8 @@ async def materialize_inbound_file(inbound_file: Dict[str, str]) -> str:
 # 实时进度推送用：当前 adapter 实例与其事件循环（在入站处理时登记）
 _HM_INSTANCE: Any = None
 _HM_LOOP: Any = None
+# pre/post_tool_call 配对：payload 缺 call_id 时 pre 生成、post 按栈弹出
+_HM_HOOK_CALL_IDS: list[str] = []
 
 
 def _push_tool_progress(step: Dict[str, Any], turn_id: str = "", thread_id: str = "") -> None:
@@ -1060,8 +1062,6 @@ class HarnessMateAdapter(BasePlatformAdapter):
                 raw_message=raw,
                 message_id=msg_id or None,
             )
-            # turn 开始前按需打补丁：register 时 gateway_agent 通常尚未 import
-            _ensure_tool_trace_patch()
             await self.handle_message(event)
         except Exception:
             logger.exception("harness_mate 处理对端消息失败")
@@ -1274,7 +1274,6 @@ class HarnessMateAdapter(BasePlatformAdapter):
         * @return：reply.data 字典
         """
         metadata = metadata or {}
-        _ensure_tool_trace_patch()
         is_streaming = bool(
             metadata.get("delta")
             or metadata.get("expect_edits")
@@ -2221,7 +2220,6 @@ class HarnessMateAdapter(BasePlatformAdapter):
         """
         del reply_to
         metadata = metadata or {}
-        _ensure_tool_trace_patch()
         thread_id, to_ws_session = self._resolve_target(chat_id, metadata)
         # 正文帧复用本轮消息 ID：优先取活跃 turn 绑定的 ID，与进度帧、done 帧归并
         msg_id = str(
@@ -2552,86 +2550,12 @@ def _is_tool_hint_text(text: str, *, has_tool_events: bool) -> bool:
     return _has_tool_hint_action(t)
 
 
-def _ensure_tool_trace_patch() -> None:
-    """
-    * @Author Leon-liao
-    * @Function: _ensure_tool_trace_patch()
-    * @Description //按需给 GatewayAgent 打工具事件补丁；register 时模块可能尚未加载，故每次发送/回包前再试
-    * @Date :2026/10/30 11:12:00
-    * @Param: 无
-    * @return：无
-    """
-    if globals().get("_HARNESS_MATE_TOOL_TRACE_PATCHED"):
-        return
-    try:
-        import sys as _sys2
-        _gw_agent_mod = _sys2.modules.get("hermes_cli.gateway_agent")
-        if _gw_agent_mod is None:
-            try:
-                import hermes_cli.gateway_agent as _gw_agent_mod  # noqa: N812
-            except Exception:
-                logger.debug(
-                    "harness_mate 跳过工具事件补丁 (hermes_cli.gateway_agent 未加载)",
-                    exc_info=True,
-                )
-                return
-        _GatewayAgent = getattr(_gw_agent_mod, "GatewayAgent", None)
-        if _GatewayAgent is None:
-            logger.debug("harness_mate 跳过工具事件补丁 (GatewayAgent 不存在)")
-            return
-        if getattr(_GatewayAgent, "_hm_tool_trace_patched", False):
-            globals()["_HARNESS_MATE_TOOL_TRACE_PATCHED"] = True
-            return
-
-        from . import tool_trace as _tool_trace
-
-        # 关键：事件分发用的是模块级 _HANDLERS 字典（模块加载时已绑定旧函数对象），
-        # 替换 GatewayAgent._on_tool_start 类方法对它无效，必须改字典本身。
-        _handlers = getattr(_gw_agent_mod, "_HANDLERS", None)
-        if not isinstance(_handlers, dict):
-            logger.debug("harness_mate 跳过工具事件补丁 (_HANDLERS 不存在)")
-            return
-        _orig_on_tool_start = _handlers.get("tool.start")
-        _orig_on_tool_complete = _handlers.get("tool.complete")
-        if _orig_on_tool_start is None or _orig_on_tool_complete is None:
-            logger.debug("harness_mate 跳过工具事件补丁 (_HANDLERS 缺少 tool.start/complete)")
-            return
-
-        def _hm_on_tool_start(self, payload, stream_callback, starts):
-            try:
-                name = payload.get("name") or payload.get("tool_name") or "tool"
-                args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
-                call_id = payload.get("tool_id") or payload.get("tool_call_id") or ""
-                _tool_trace.record_start(str(call_id), str(name), args)
-                logger.info("harness_mate tool.start id=%s name=%s", call_id, name)
-            except Exception:
-                logger.debug("harness_mate 记录工具开始失败", exc_info=True)
-            return _orig_on_tool_start(self, payload, stream_callback, starts)
-
-        def _hm_on_tool_complete(self, payload, stream_callback, starts):
-            try:
-                name = payload.get("name") or payload.get("tool_name") or "tool"
-                call_id = payload.get("tool_id") or payload.get("tool_call_id") or ""
-                duration = float(payload.get("duration_s") or 0.0)
-                _tool_trace.record_complete(
-                    str(call_id), str(name), duration,
-                    bool(payload.get("is_error")), payload.get("result"),
-                )
-            except Exception:
-                logger.debug("harness_mate 记录工具完成失败", exc_info=True)
-            return _orig_on_tool_complete(self, payload, stream_callback, starts)
-
-        _handlers["tool.start"] = _hm_on_tool_start
-        _handlers["tool.complete"] = _hm_on_tool_complete
-        _GatewayAgent._hm_tool_trace_patched = True
-        globals()["_HARNESS_MATE_TOOL_TRACE_PATCHED"] = True
-        logger.info("harness_mate 已打上 _HANDLERS 工具事件补丁")
-    except Exception:
-        logger.debug("harness_mate 跳过工具事件补丁", exc_info=True)
-
-
 def _hm_hook_pre_tool_call(tool_name=None, args=None, tool_call_id=None, **kwargs):
-    """官方 pre_tool_call hook：工具开始执行（在 agent 进程内触发，跨进程可靠）"""
+    """官方 pre_tool_call hook：工具开始执行（在 agent 进程内触发，跨进程可靠）。
+
+    运行时回调发的是 tool.started/tool.completed，旧 _HANDLERS 补丁的 tool.start/complete
+    永远对不上；步骤采集只走本 hook 通道。
+    """
     try:
         from . import tool_trace as _tt
         turn_id = str(kwargs.get("turn_id") or "").strip()
@@ -2643,14 +2567,17 @@ def _hm_hook_pre_tool_call(tool_name=None, args=None, tool_call_id=None, **kwarg
             inst._bind_turn(thread_id, turn_id)
         if turn_id:
             _tt.set_turn(turn_id)
+        # call_id 取 payload 里的 id；缺失时生成并压栈，供 post 配对
+        call_id = str(tool_call_id or kwargs.get("id") or "").strip() or str(uuid.uuid4())
+        _HM_HOOK_CALL_IDS.append(call_id)
         _tt.record_start(
-            str(tool_call_id or ""),
+            call_id,
             str(tool_name or ""),
             args if isinstance(args, dict) else {},
             thread_id=thread_id,
             turn_id=turn_id,
         )
-        logger.info("harness_mate hook pre_tool_call name=%s", tool_name)
+        logger.info("harness_mate hook pre_tool_call id=%s name=%s", call_id, tool_name)
     except Exception:
         logger.debug("harness_mate hook pre_tool_call 失败", exc_info=True)
     return None
@@ -2680,8 +2607,13 @@ def _hm_hook_post_tool_call(tool_name=None, args=None, tool_call_id=None, result
             is_error = True
         else:
             is_error = False
+        call_id = str(tool_call_id or kwargs.get("id") or "").strip()
+        if call_id and call_id in _HM_HOOK_CALL_IDS:
+            _HM_HOOK_CALL_IDS.remove(call_id)
+        elif _HM_HOOK_CALL_IDS:
+            call_id = _HM_HOOK_CALL_IDS.pop()
         step = _tt.record_complete(
-            str(tool_call_id or ""),
+            call_id,
             str(tool_name or ""),
             float(duration_ms or 0) / 1000.0,
             is_error,
@@ -2693,7 +2625,7 @@ def _hm_hook_post_tool_call(tool_name=None, args=None, tool_call_id=None, result
             _push_tool_progress(step, turn_id=turn_id, thread_id=thread_id)  # type: ignore[arg-type]
         except Exception:
             logger.debug("harness_mate 进度帧推送异常", exc_info=True)
-        logger.info("harness_mate hook post_tool_call name=%s", tool_name)
+        logger.info("harness_mate hook post_tool_call id=%s name=%s", call_id, tool_name)
     except Exception:
         logger.debug("harness_mate hook post_tool_call 失败", exc_info=True)
     return None
