@@ -498,8 +498,34 @@ async def materialize_inbound_file(inbound_file: Dict[str, str]) -> str:
 # 实时进度推送用：当前 adapter 实例与其事件循环（在入站处理时登记）
 _HM_INSTANCE: Any = None
 _HM_LOOP: Any = None
-# pre/post_tool_call 配对：payload 缺 call_id 时 pre 生成、post 按栈弹出
-_HM_HOOK_CALL_IDS: list[str] = []
+# pre/post_tool_call 配对：按 thread_id 分桶；缺 call_id 时只 pop 同 thread 栈；每桶上限 200
+_HM_HOOK_CALL_IDS: dict[str, list[str]] = {}
+_HM_HOOK_CALL_IDS_MAX = 200
+
+
+def _hook_call_ids_bucket(thread_id: str) -> list[str]:
+    tid = str(thread_id or "").strip() or "_"
+    bucket = _HM_HOOK_CALL_IDS.setdefault(tid, [])
+    return bucket
+
+
+def _hook_call_ids_push(thread_id: str, call_id: str) -> None:
+    bucket = _hook_call_ids_bucket(thread_id)
+    bucket.append(str(call_id))
+    overflow = len(bucket) - _HM_HOOK_CALL_IDS_MAX
+    if overflow > 0:
+        del bucket[0:overflow]
+
+
+def _hook_call_ids_pop(thread_id: str, call_id: str = "") -> str:
+    bucket = _hook_call_ids_bucket(thread_id)
+    cid = str(call_id or "").strip()
+    if cid and cid in bucket:
+        bucket.remove(cid)
+        return cid
+    if bucket:
+        return bucket.pop()
+    return cid
 
 
 def _push_tool_progress(step: Dict[str, Any], turn_id: str = "", thread_id: str = "") -> None:
@@ -2567,9 +2593,9 @@ def _hm_hook_pre_tool_call(tool_name=None, args=None, tool_call_id=None, **kwarg
             inst._bind_turn(thread_id, turn_id)
         if turn_id:
             _tt.set_turn(turn_id)
-        # call_id 取 payload 里的 id；缺失时生成并压栈，供 post 配对
+        # call_id 取 payload 里的 id；缺失时生成并压入本 thread 桶，供 post 配对
         call_id = str(tool_call_id or kwargs.get("id") or "").strip() or str(uuid.uuid4())
-        _HM_HOOK_CALL_IDS.append(call_id)
+        _hook_call_ids_push(thread_id, call_id)
         _tt.record_start(
             call_id,
             str(tool_name or ""),
@@ -2607,11 +2633,9 @@ def _hm_hook_post_tool_call(tool_name=None, args=None, tool_call_id=None, result
             is_error = True
         else:
             is_error = False
-        call_id = str(tool_call_id or kwargs.get("id") or "").strip()
-        if call_id and call_id in _HM_HOOK_CALL_IDS:
-            _HM_HOOK_CALL_IDS.remove(call_id)
-        elif _HM_HOOK_CALL_IDS:
-            call_id = _HM_HOOK_CALL_IDS.pop()
+        call_id = _hook_call_ids_pop(
+            thread_id, str(tool_call_id or kwargs.get("id") or "").strip()
+        )
         step = _tt.record_complete(
             call_id,
             str(tool_name or ""),
@@ -2649,6 +2673,7 @@ def register(ctx) -> None:
     * @Date :2026/06/30 18:30:00
     * @Param: ctx: Hermes 插件注册上下文
     """
+    _HM_HOOK_CALL_IDS.clear()
     _patch_harness_mate_thread_metadata()
     _register_tool_trace_hooks(ctx)
     ctx.register_platform(
