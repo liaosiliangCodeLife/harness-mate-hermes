@@ -559,6 +559,14 @@ def _push_tool_progress(step: Dict[str, Any], turn_id: str = "", thread_id: str 
         elif not inst._turn_msg_id.get(tid):
             logger.info("hm progress skip: turn closed tid=%s", tid)
             return
+        # 兜底：步骤 created_at 超过 TTL（10 分钟）则不下发，避免旧操作混进 progress
+        try:
+            created = int(step.get("created_at") or 0)
+            if created and (int(time.time()) - created) > int(getattr(_tt, "TTL_SECONDS", 600)):
+                logger.info("hm progress skip: stale step tool=%s age=%ss", step.get("tool"), int(time.time()) - created)
+                return
+        except Exception:
+            pass
         # 归属用本轮回复的消息 ID；取不到才回退老的 prog- 前缀（兼容未升级路径）
         message_id = (
             inst._msg_by_turn.get(turn_id)
@@ -927,8 +935,8 @@ class HarnessMateAdapter(BasePlatformAdapter):
             self._ws = None
             if not self._should_reconnect:
                 self._mark_disconnected()
-                return
-            await self._handle_connection_lost()
+            else:
+                await self._handle_connection_lost()
 
     async def _on_gateway_message(self, raw: Dict[str, Any]) -> None:
         """
@@ -1111,7 +1119,8 @@ class HarnessMateAdapter(BasePlatformAdapter):
             try:
                 from . import tool_trace as _tt
                 _tt.reset(tid)
-                _tt.set_turn(turn)
+                _tt.set_thread(tid)
+                _tt.set_turn(turn, tid)
             except Exception:
                 pass
         return self._turn_msg_id[tid]
@@ -2592,7 +2601,7 @@ def _hm_hook_pre_tool_call(tool_name=None, args=None, tool_call_id=None, **kwarg
         if inst is not None:
             inst._bind_turn(thread_id, turn_id)
         if turn_id:
-            _tt.set_turn(turn_id)
+            _tt.set_turn(turn_id, thread_id)
         # call_id 取 payload 里的 id；缺失时生成并压入本 thread 桶，供 post 配对
         call_id = str(tool_call_id or kwargs.get("id") or "").strip() or str(uuid.uuid4())
         _hook_call_ids_push(thread_id, call_id)
@@ -2621,7 +2630,7 @@ def _hm_hook_post_tool_call(tool_name=None, args=None, tool_call_id=None, result
         if inst is not None:
             inst._bind_turn(thread_id, turn_id)
         if turn_id:
-            _tt.set_turn(turn_id)
+            _tt.set_turn(turn_id, thread_id)
         # is_error：优先 kwargs；否则 result 为异常或带 error 字段视为失败（勿写死 False）
         if "is_error" in kwargs:
             is_error = bool(kwargs.get("is_error"))

@@ -1,16 +1,16 @@
 name: HarnessMate
 label: HarnessMate
 kind: platform
-version: 0.6.26
+version: 0.6.27
 description: Go WS Gateway adapter for Hermes Agent (/ws endpoint, ws_session_id P2P). Configure bot_id + bot_key only for gateway connection.
 author: harness_mate
 requires_env:
   - name: HARNESS_MATE_BOT_ID
-    description: HarnessMate Bot ID used when connecting to WS Gateway
+    description: 优先配在 config.yaml 的 platforms.HarnessMate.bot_id；一台机器跑多个智能体时切勿填这里，否则多实例共用同一个 bot 会互相抢
     prompt: Bot ID
     password: false
   - name: HARNESS_MATE_BOT_KEY
-    description: HarnessMate Bot key for WS JWT HMAC signing (must match ws_gateway JWT_SECRET)
+    description: HarnessMate Bot key for WS JWT HMAC signing (must match ws_gateway JWT_SECRET)；同机多实例请写进各自的 config.yaml
     prompt: Bot Key
     password: true
 optional_env:

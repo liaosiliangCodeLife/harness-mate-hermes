@@ -15,12 +15,13 @@ import time
 import uuid
 from typing import Any
 
-TTL_SECONDS = 600
+TTL_SECONDS = 600  # 10 分钟：下发前丢弃超时残留
 MAX_OBSERVATION = 300
 MAX_TOOL_INPUT = 500
 
 _lock = threading.Lock()
 _inflight: dict[str, dict] = {}
+# 按 thread|turn 双键分桶；set_turn / reset 清旧轮，TTL 兜底防残留
 _steps: dict[str, list[dict]] = {}
 _seq: dict[str, int] = {}
 _turn_thread: dict[str, str] = {}
@@ -52,25 +53,33 @@ def thread_of_turn(turn_id: str) -> str:
         return str(_turn_thread.get(u) or "")
 
 
-def snapshot(thread_id: str = "", turn_id: str = "") -> list:
-    """取指定线程+轮次的步骤副本（不清空，供实时进度帧使用）"""
-    key = _bucket_key(thread_id, turn_id)
-    with _lock:
-        if key in _steps:
-            return list(_steps[key])
-        return []
-
-
 def set_thread(thread_id: str) -> None:
     """标记当前处理的会话线程，工具步骤按线程分桶，避免多轮并发互相抢走"""
     global _current_thread
     _current_thread = str(thread_id or "")
 
 
-def set_turn(turn_id: str) -> None:
-    """标记当前轮次（message_id），步骤按 thread|turn 双键隔离，跨轮不串"""
+def set_turn(turn_id: str, thread_id: str = "") -> None:
+    """标记当前轮次（message_id / hermes turn），并清掉该 thread 下其它旧 turn 桶。"""
     global _current_turn
-    _current_turn = str(turn_id or "")
+    u = str(turn_id or "").strip()
+    _current_turn = u
+    if not u:
+        return
+    with _lock:
+        tid = (
+            str(thread_id or "").strip()
+            or str(_turn_thread.get(u) or "")
+            or str(_current_thread or "").strip()
+        )
+        if not tid:
+            return
+        _turn_thread[u] = tid
+        new_key = f"{tid}|{u}"
+        prefix = f"{tid}|"
+        for k in [k for k in _steps.keys() if k.startswith(prefix) and k != new_key]:
+            _steps.pop(k, None)
+            _seq.pop(k, None)
 
 
 def _bucket_key(thread_id: str = "", turn_id: str = "") -> str:
@@ -83,6 +92,33 @@ def _bucket_key(thread_id: str = "", turn_id: str = "") -> str:
 def _bucket(thread_id: str = "", turn_id: str = "") -> list:
     """取指定线程+轮次（缺省当前）的步骤桶"""
     return _steps.setdefault(_bucket_key(thread_id, turn_id), [])
+
+
+def _fresh(items: list[dict], *, now: int | None = None) -> list[dict]:
+    """丢掉 created_at 超过 TTL 的步骤（下发前兜底；无时间戳视作过期）"""
+    cutoff = int(now if now is not None else time.time()) - TTL_SECONDS
+    return [
+        item for item in items
+        if int(item.get("created_at") or 0) >= cutoff
+    ]
+
+
+def _prune_locked(thread_id: str = "", turn_id: str = "") -> list[dict]:
+    """就地剪掉超时步骤，返回仍有效的副本（调用方须已持锁）"""
+    key = _bucket_key(thread_id, turn_id)
+    bucket = _steps.get(key)
+    if not bucket:
+        return []
+    kept = _fresh(bucket)
+    if len(kept) != len(bucket):
+        bucket[:] = kept
+    return list(kept)
+
+
+def snapshot(thread_id: str = "", turn_id: str = "") -> list:
+    """取指定线程+轮次的步骤副本（不清空）；下发前丢弃超时残留。"""
+    with _lock:
+        return _prune_locked(thread_id, turn_id)
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -157,21 +193,21 @@ def record_start(
     * @Author Leon-liao
     * @Function:
     record_start(call_id, name, args)
-    * @Description //记录工具调用开始
+    * @Description //记录工具调用开始；顺手清同桶超 10 分钟残留
     * @Date :2026/10/30 09:10:00
     * @Param:
     call_id: 调用 id；name: 工具名；args: 入参
     * @return：无
     """
     with _lock:
-        # TTL 清理：post 一直不来的孤儿 inflight（工具被取消/进程异常）最多留 10 分钟
-        cutoff = time.time() - 600
-        for k in [k for k, v in _inflight.items() if float(v.get("started") or 0) < cutoff]:
-            _inflight.pop(k, None)
+        step_thread = str(thread_id or _current_thread or "").strip()
+        step_turn = str(turn_id or _current_turn or "").strip()
+        # 同桶超时残留先剪掉，避免旧步骤跟着新一轮一起被 snapshot / drain
+        _prune_locked(step_thread, step_turn)
         _inflight[str(call_id or "")] = {
             "name": name or "tool",
-            "thread": str(thread_id or _current_thread or ""),
-            "turn": str(turn_id or _current_turn or ""),
+            "thread": step_thread,
+            "turn": step_turn,
             "args": args if isinstance(args, dict) else {},
             "started": time.time(),
         }
@@ -185,7 +221,7 @@ def record_complete(
         result: Any,
         thread_id: str = "",
         turn_id: str = "",
-) -> dict:
+) -> None:
     """
     * @Author Leon-liao
     * @Function:
@@ -194,7 +230,7 @@ def record_complete(
     * @Date :2026/10/30 09:10:00
     * @Param:
     call_id: 调用 id；name: 工具名；duration: 耗时秒；is_error: 是否失败；result: 返回值
-    * @return：写入的步骤 dict
+    * @return：无
     """
     key = str(call_id or "")
     with _lock:
@@ -218,6 +254,8 @@ def record_complete(
         if not step_turn:
             step_turn = _current_turn
         bkey = _bucket_key(step_thread, step_turn)
+        # 写入前先剪掉本桶超时残留，避免旧步骤跟着新步一起被 snapshot
+        _prune_locked(step_thread, step_turn)
         seq = int(_seq.get(bkey) or 0) + 1
         _seq[bkey] = seq
         step = {
@@ -242,20 +280,15 @@ def drain(thread_id: str = "", turn_id: str = "") -> list[dict]:
     * @Author Leon-liao
     * @Function:
     drain()
-    * @Description //取出并清空待上报步骤；顺带丢弃超时残留
+    * @Description //取出并清空本轮 thread|turn 桶；超时步骤直接丢掉。
     * @Date :2026/10/30 09:10:00
     * @Param:
-    无
+    thread_id: 会话线程；turn_id: 本轮 turn
     * @return：步骤列表
     """
-    now = int(time.time())
-    cutoff = now - TTL_SECONDS
     key = _bucket_key(thread_id, turn_id)
     with _lock:
-        kept = [
-            item for item in _steps.pop(key, [])
-            if int(item.get("created_at") or 0) >= cutoff
-        ]
+        kept = _fresh(_steps.pop(key, []))
         _seq.pop(key, None)
         # 本轮结束：顺手清掉该线程其它旧轮次，避免残留到下一轮
         t = str(thread_id or _current_thread or "").strip()
@@ -270,7 +303,7 @@ def drain(thread_id: str = "", turn_id: str = "") -> list[dict]:
 def reset(thread_id: str = "") -> None:
     """
     * @Function: reset(thread_id)
-    * @Description //新一轮开始：丢弃上一轮残留步骤（含空桶），避免跨轮串步
+    * @Description //新一轮 turn 开始（第一条 progress 前）：清空该 thread 下所有 turn 桶，避免跨轮串步
     * @Param: thread_id
     * @return：无
     """
@@ -305,3 +338,4 @@ def clear() -> None:
         _inflight.clear()
         _steps.clear()
         _seq.clear()
+        _turn_thread.clear()

@@ -76,6 +76,20 @@ HarnessMate 平台 ──HTTP/SSE──> Flask API ──HTTP──> Hub ──W
 
 高危命令会发 `approval` 帧到平台「授权」页；你在页面上点「允许」后，平台经 WS 下行推送 `approval_result` 帧，插件立即解阻塞。**只需要 `bot_id` + `bot_key`，不需要任何其它密钥。** 也可用对话 `/approve` / `/deny` 兜底。
 
+## 四（续）、一台机器跑多个智能体
+
+同机起多个 Hermes 实例时，把 bot 身份写进各自 profile 的 `config.yaml`，不要写全局 `.env`：
+
+```yaml
+platforms:
+  HarnessMate:
+    enabled: true
+    bot_id: "bt-xxx"
+    bot_key: "xxx"
+```
+
+`~/.hermes/.env` 里的 `HARNESS_MATE_BOT_ID` / `HARNESS_MATE_BOT_KEY` 要删掉或留空；`config.yaml` 是每个 profile 一份，天然隔离。
+
 ## 五、安装与排障
 
 安装见 [`INSTALL.md`](INSTALL.md)，Agent 行为约定见 [`AGENTS.md`](AGENTS.md)。

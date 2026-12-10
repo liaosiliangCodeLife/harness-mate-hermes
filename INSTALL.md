@@ -147,6 +147,24 @@ Hermes 执行高危命令时，插件会：
 
 ---
 
+## 4.5 一台机器跑多个智能体
+
+同机起多个 Hermes 实例（多个 profile）时，**不要**把 bot 身份写进全局 `~/.hermes/.env`，否则多实例会共用同一个 bot、互相抢连接。
+
+每个 profile 各自的 `config.yaml` 里写：
+
+```yaml
+platforms:
+  HarnessMate:
+    enabled: true
+    bot_id: "bt-xxx"
+    bot_key: "xxx"
+```
+
+同时把 `~/.hermes/.env` 里的 `HARNESS_MATE_BOT_ID` / `HARNESS_MATE_BOT_KEY` 删掉或留空。`config.yaml` 是每个 profile 一份，天然隔离。
+
+---
+
 ## 5. 生效
 
 平台插件跑在 Hermes 进程里，装完或改完配置都要让它重新加载：
