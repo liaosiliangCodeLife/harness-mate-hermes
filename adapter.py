@@ -127,6 +127,77 @@ def _collect_version_info() -> Dict[str, str]:
     return dict(_VERSION_INFO_CACHE)
 
 
+# Hermes show_reasoning 会把推理块拼进正文最前面；三种样式都要认。
+_REASON_LABEL = r"(?:推理|[Rr]easoning)"
+_RE_REASON_CODE_HEAD = re.compile(
+    r"^💭\s*\*\*\s*" + _REASON_LABEL + r"\s*[：:]\s*\*\*\s*\n```(?:text)?[ \t]*\n",
+)
+_RE_REASON_FENCE_CLOSE = re.compile(r"^```(?:text)?[ \t]*$")
+_RE_REASON_BQ_HEAD = re.compile(
+    r"^>\s*💭\s*\*\*\s*" + _REASON_LABEL + r"\s*[：:]\s*\*\*\s*\n",
+)
+_RE_REASON_SUB_HEAD = re.compile(
+    r"^-#\s*💭\s*" + _REASON_LABEL + r"\s*\n",
+)
+
+
+def strip_leading_reasoning_block(text: str) -> str:
+    """
+    * @Author Leon-liao
+    * @Function: strip_leading_reasoning_block(text)
+    * @Description //仅当开头（允许前导空白）命中 Hermes 推理三种模板时剥掉整块和紧跟空行；剥完为空或不命中则原样返回
+    * @Date :2026/12/21 11:30:00
+    * @Param: text: 智能体回复正文
+    * @return：剥后正文，或原样
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    body = text.lstrip()
+    if not body:
+        return text
+    rest = _strip_reason_code(body)
+    if rest is None:
+        rest = _strip_reason_quoted(body, _RE_REASON_BQ_HEAD, ">")
+    if rest is None:
+        rest = _strip_reason_quoted(body, _RE_REASON_SUB_HEAD, "-#")
+    if rest is None:
+        return text
+    rest = rest.lstrip("\r\n")
+    if not rest.strip():
+        return text
+    return rest
+
+
+def _strip_reason_code(body: str) -> Optional[str]:
+    """剥 code 样式推理块；未闭合或不命中返回 None。"""
+    matched = _RE_REASON_CODE_HEAD.match(body)
+    if not matched:
+        return None
+    after = body[matched.end():]
+    offset = 0
+    for line in after.splitlines(keepends=True):
+        if _RE_REASON_FENCE_CLOSE.match(line.rstrip("\r\n")):
+            return after[offset + len(line):]
+        offset += len(line)
+    return None
+
+
+def _strip_reason_quoted(body: str, head: "re.Pattern[str]", prefix: str) -> Optional[str]:
+    """剥 blockquote / subtext 样式推理块；不命中返回 None。"""
+    matched = head.match(body)
+    if not matched:
+        return None
+    after = body[matched.end():]
+    offset = 0
+    for line in after.splitlines(keepends=True):
+        raw = line.rstrip("\r\n")
+        if raw.startswith(prefix):
+            offset += len(line)
+            continue
+        break
+    return after[offset:]
+
+
 MAX_MESSAGE_LENGTH = int(os.getenv("HARNESS_MATE_MAX_MESSAGE_LENGTH", "40960"))
 DEDUP_MAX_SIZE = 1000
 RECONNECT_MIN_DELAY = float(os.getenv("HARNESS_MATE_RECONNECT_MIN_DELAY", "1"))
@@ -637,6 +708,7 @@ class HarnessMateAdapter(BasePlatformAdapter):
         self._should_reconnect = False
         self._reconnect_delay = RECONNECT_MIN_DELAY
         self._send_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
         self._dedup = MessageDeduplicator(max_size=DEDUP_MAX_SIZE)
         self._reply_targets: Dict[Tuple[str, str], str] = {}
         self._peer_by_device: Dict[str, str] = {}
@@ -767,29 +839,33 @@ class HarnessMateAdapter(BasePlatformAdapter):
         """
         * @Author Leon-liao
         * @Function: _establish_connection()
-        * @Description //建立 WebSocket 连接并启动读循环
+        * @Description //建立 WebSocket 连接并启动读循环（单连接互斥，避免旧读循环清掉新连接）
         * @Date :2026/07/01 16:00:00
         * @Param: 无
         * @return：连接成功返回 True
         """
-        try:
-            url = self._build_connect_url()
-            self._ws = await websockets.connect(
-                url,
-                ping_interval=HARNESS_MATE_PING_INTERVAL,
-                ping_timeout=HARNESS_MATE_PING_TIMEOUT,
-                close_timeout=5,
-                max_size=1024 * 1024,
-            )
-            self._read_task = asyncio.create_task(self._read_loop())
-            self._mark_connected()
-            # 重连成功后补发此前失败的 done 帧
-            await self._flush_pending_done()
-            return True
-        except Exception as exc:
-            logger.warning("harness_mate 连接 WS 网关失败: %s", exc)
-            await self._cleanup_ws()
-            return False
+        async with self._connect_lock:
+            if self._ws is not None and not getattr(self._ws, "closed", True):
+                return True
+            try:
+                url = self._build_connect_url()
+                ws = await websockets.connect(
+                    url,
+                    ping_interval=HARNESS_MATE_PING_INTERVAL,
+                    ping_timeout=HARNESS_MATE_PING_TIMEOUT,
+                    close_timeout=5,
+                    max_size=1024 * 1024,
+                )
+                self._ws = ws
+                self._read_task = asyncio.create_task(self._read_loop(ws))
+                self._mark_connected()
+                # 重连成功后补发此前失败的 done 帧
+                await self._flush_pending_done()
+                return True
+            except Exception as exc:
+                logger.warning("harness_mate 连接 WS 网关失败: %s", exc)
+                await self._cleanup_ws()
+                return False
 
     async def _handle_connection_lost(self) -> None:
         """
@@ -900,15 +976,14 @@ class HarnessMateAdapter(BasePlatformAdapter):
         """
         return {"name": chat_id, "type": "dm"}
 
-    async def _read_loop(self) -> None:
+    async def _read_loop(self, ws) -> None:
         """
         * @Author Leon-liao
-        * @Function: _read_loop()
-        * @Description //持续读取网关推送的消息并分发处理
+        * @Function: _read_loop(ws)
+        * @Description //持续读取网关推送的消息并分发处理；仅当前连接收尾时才清状态
         * @Date :2026/06/30 18:30:00
-        * @Param: 无
+        * @Param: ws: 建立连接时绑定的 WebSocket，用于身份校验避免清掉新连接
         """
-        ws = self._ws
         if ws is None:
             return
         try:
@@ -932,11 +1007,14 @@ class HarnessMateAdapter(BasePlatformAdapter):
         except Exception:
             logger.exception("harness_mate 读循环异常")
         finally:
-            self._ws = None
-            if not self._should_reconnect:
-                self._mark_disconnected()
+            if self._ws is ws:
+                self._ws = None
+                if not self._should_reconnect:
+                    self._mark_disconnected()
+                else:
+                    await self._handle_connection_lost()
             else:
-                await self._handle_connection_lost()
+                logger.debug("harness_mate 旧读循环收尾，连接已被替换，跳过状态清理")
 
     async def _on_gateway_message(self, raw: Dict[str, Any]) -> None:
         """
@@ -1412,6 +1490,8 @@ class HarnessMateAdapter(BasePlatformAdapter):
             )
             return SendResult(success=False, error="to_ws_session not resolved")
 
+        # 推理块只应走 metadata.reasoning；正文里开头的 Hermes 模板先剥掉再组帧
+        content = strip_leading_reasoning_block(content)
         reply_data = self._build_reply_data(
             content,
             message_id,
@@ -2685,7 +2765,7 @@ def register(ctx) -> None:
     _HM_HOOK_CALL_IDS.clear()
     _patch_harness_mate_thread_metadata()
     _register_tool_trace_hooks(ctx)
-    ctx.register_platform(
+    platform_kwargs = dict(
         name="harness_mate",
         label="HarnessMate",
         adapter_factory=_build_adapter,
@@ -2703,3 +2783,16 @@ def register(ctx) -> None:
         emoji="🧩",
         allow_update_command=True,
     )
+    try:
+        # 关掉 Hermes 的「中间旁白分段」：工具调用边界不再 seal/另起消息 id，
+        # 整轮回复只发一条（修群聊/私聊里同一轮被拆成两个气泡）
+        ctx.register_platform(
+            **platform_kwargs,
+            display_overrides={"interim_assistant_messages": False},
+        )
+    except TypeError:
+        # 老版本 Hermes 不认 display_overrides：退化为有分段但能连上
+        logger.warning(
+            "harness_mate: 当前 Hermes 不支持 display_overrides，回退注册（可能仍会拆气泡）"
+        )
+        ctx.register_platform(**platform_kwargs)
