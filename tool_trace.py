@@ -70,7 +70,6 @@ def set_turn(turn_id: str, thread_id: str = "") -> None:
         tid = (
             str(thread_id or "").strip()
             or str(_turn_thread.get(u) or "")
-            or str(_current_thread or "").strip()
         )
         if not tid:
             return
@@ -84,7 +83,7 @@ def set_turn(turn_id: str, thread_id: str = "") -> None:
 
 def _bucket_key(thread_id: str = "", turn_id: str = "") -> str:
     """桶键：thread|turn，双键隔离，跨轮/跨会话都不串"""
-    t = str(thread_id or _current_thread or "").strip()
+    t = str(thread_id or "").strip()
     u = str(turn_id or _current_turn or "").strip()
     return f"{t}|{u}"
 
@@ -200,7 +199,7 @@ def record_start(
     * @return：无
     """
     with _lock:
-        step_thread = str(thread_id or _current_thread or "").strip()
+        step_thread = str(thread_id or "").strip()
         step_turn = str(turn_id or _current_turn or "").strip()
         # 同桶超时残留先剪掉，避免旧步骤跟着新一轮一起被 snapshot / drain
         _prune_locked(step_thread, step_turn)
@@ -249,8 +248,6 @@ def record_complete(
                 args = maybe_args
             if not name:
                 name = str(started_meta.get("name") or "tool")
-        if not step_thread:
-            step_thread = _current_thread
         if not step_turn:
             step_turn = _current_turn
         bkey = _bucket_key(step_thread, step_turn)
@@ -291,7 +288,7 @@ def drain(thread_id: str = "", turn_id: str = "") -> list[dict]:
         kept = _fresh(_steps.pop(key, []))
         _seq.pop(key, None)
         # 本轮结束：顺手清掉该线程其它旧轮次，避免残留到下一轮
-        t = str(thread_id or _current_thread or "").strip()
+        t = str(thread_id or "").strip()
         if t:
             prefix = f"{t}|"
             for k in [k for k in _steps.keys() if k.startswith(prefix) and k != key]:
@@ -307,7 +304,7 @@ def reset(thread_id: str = "") -> None:
     * @Param: thread_id
     * @return：无
     """
-    t = str(thread_id or _current_thread or "").strip()
+    t = str(thread_id or "").strip()
     with _lock:
         if t:
             prefix = f"{t}|"

@@ -13,10 +13,12 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.request import url2pathname
+from urllib.parse import quote
+from urllib.request import ProxyHandler, Request, build_opener, url2pathname
 import hashlib
 
 import jwt
@@ -67,6 +69,8 @@ from gateway.platforms.helpers import MessageDeduplicator
 logger = logging.getLogger(__name__)
 
 _VERSION_INFO_CACHE: Optional[Dict[str, str]] = None
+# done 后仍保留 turn→message_id，供同轮迟到 hook 复用；超出则丢最旧
+_MSG_BY_TURN_MAX = 256
 
 
 def _collect_version_info() -> Dict[str, str]:
@@ -212,6 +216,7 @@ WS_GATEWAY_WS_URL = "wss://ws-agent.alltman.com:1443/ws"
 # harness_mate 业务层消息类型（放在网关 data 负载内，网关本身不解析）
 TYPE_MESSAGE = "message"
 TYPE_APPROVAL_RESULT = "approval_result"
+TYPE_CLARIFY_RESULT = "clarify_result"
 TYPE_REPLY = "reply"
 
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300
@@ -608,7 +613,7 @@ def _push_tool_progress(step: Dict[str, Any], turn_id: str = "", thread_id: str 
         return
     try:
         from . import tool_trace as _tt
-        tid = str(thread_id or "").strip() or _tt.current_thread()
+        tid = str(thread_id or "").strip()
         if not tid:
             logger.info("hm progress skip: empty thread")
             return
@@ -622,7 +627,7 @@ def _push_tool_progress(step: Dict[str, Any], turn_id: str = "", thread_id: str 
             return
         acct, thread_id, peer = target
         turn_id = str(turn_id or "").strip()
-        # 本轮已结束（done 后已清 mapping）：不再发孤儿进度帧
+        # 未绑定的 turn / 无打开中的回复轮：不发孤儿进度帧（后台整理轮走这里）
         if turn_id:
             if turn_id not in inst._msg_by_turn:
                 logger.info("hm progress skip: turn closed tid=%s turn=%s", tid, turn_id)
@@ -638,12 +643,15 @@ def _push_tool_progress(step: Dict[str, Any], turn_id: str = "", thread_id: str 
                 return
         except Exception:
             pass
-        # 归属用本轮回复的消息 ID；取不到才回退老的 prog- 前缀（兼容未升级路径）
-        message_id = (
+        # 归属用本轮已有消息 ID；取不到则丢弃，禁止再生成新 uuid
+        message_id = str(
             inst._msg_by_turn.get(turn_id)
-            or inst._turn_message_id(thread_id)
-            or ("prog-" + thread_id)
-        )
+            or inst._turn_msg_id.get(thread_id)
+            or ""
+        ).strip()
+        if not message_id:
+            logger.info("hm progress skip: no message id tid=%s turn=%s", thread_id, turn_id)
+            return
         data = {
             "text": "",
             "message_id": message_id,
@@ -731,6 +739,8 @@ class HarnessMateAdapter(BasePlatformAdapter):
         # 审批：approval_id → {session_key, chat_id, thread_id, peer, timer}
         self._approval_counter = itertools.count(1)
         self._approval_state: Dict[str, Dict[str, Any]] = {}
+        # 澄清：client_id → {clarify_id, session_key, chat_id, thread_id, peer, timeout_ms, started_at}
+        self._clarify_state: Dict[str, Dict[str, Any]] = {}
         self.upload_url = resolve_upload_url(_cfg_get(config, "upload_url", ""))
         self.api_base = (
             _cfg_get(config, "api_base", "")
@@ -1035,6 +1045,9 @@ class HarnessMateAdapter(BasePlatformAdapter):
         if msg_type == TYPE_APPROVAL_RESULT:
             await self._on_approval_result(data)
             return
+        if msg_type == TYPE_CLARIFY_RESULT:
+            await self._on_clarify_result(data)
+            return
         if msg_type == TYPE_MESSAGE:
             await self._on_peer_message(peer_session, data, raw)
             return
@@ -1207,22 +1220,54 @@ class HarnessMateAdapter(BasePlatformAdapter):
         """本轮结束（done 已发）后清掉映射，下一轮重新生成，避免跨轮复用同一个消息 ID"""
         self._turn_msg_id.pop(str(thread_id or "").strip(), None)
 
+    def _remember_msg_by_turn(self, turn_id: str, message_id: str) -> None:
+        """
+        * @Author Leon-liao
+        * @Function: _remember_msg_by_turn(turn_id, message_id)
+        * @Description //写入 turn→message_id，超出容量时丢掉最旧条目，防止映射无限涨
+        * @Date :2026/12/27 21:40:00
+        * @Param: turn_id: Hermes 本轮 turn；message_id: 本轮回复消息 ID
+        * @return：无
+        """
+        turn = str(turn_id or "").strip()
+        msg = str(message_id or "").strip()
+        if not turn or not msg:
+            return
+        self._msg_by_turn.pop(turn, None)
+        self._msg_by_turn[turn] = msg
+        while len(self._msg_by_turn) > _MSG_BY_TURN_MAX:
+            oldest = next(iter(self._msg_by_turn))
+            self._msg_by_turn.pop(oldest, None)
+
     def _bind_turn(self, thread_id: str, turn_id: str) -> str:
-        """把 Hermes 的 turn_id 绑定到一个稳定的消息 ID；返回该消息 ID。"""
+        """
+        * @Author Leon-liao
+        * @Function: _bind_turn(thread_id, turn_id)
+        * @Description //把 Hermes turn 绑到入站打开中的回复消息 ID。无打开轮且映射未命中时返回空串，禁止再生成新 uuid
+        * @Date :2026/12/27 21:40:00
+        * @Param: thread_id: 会话线程；turn_id: Hermes 本轮 turn，老版本可空
+        * @return：本轮消息 ID；无法绑定时返回空串
+        """
         tid = str(thread_id or "").strip()
         turn = str(turn_id or "").strip()
+        open_id = str(self._turn_msg_id.get(tid) or "").strip() if tid else ""
         if not turn:
-            # 兼容：老版本 Hermes 不带 turn_id，退回线程级逻辑
-            return self._turn_message_id(tid)
-        msg_id = self._msg_by_turn.get(turn)
-        if not msg_id:
-            # 必须复用本轮入站时生成的 ID，否则正文帧（入站 ID）和工具进度帧（这里新建）
-            # 会落到两条消息上，表现为「正文一条 + 工具一条」或者空壳消息
-            msg_id = self._turn_message_id(tid) or str(uuid.uuid4())
-            self._msg_by_turn[turn] = msg_id
+            # 兼容：老版本 Hermes 不带 turn_id，只复用入站打开中的轮次
+            return open_id
+        msg_id = str(self._msg_by_turn.get(turn) or "").strip()
+        if msg_id:
+            self._remember_msg_by_turn(turn, msg_id)
+            # 仅当前仍打开的回复轮才刷新 active turn，避免 done 后迟到 hook 把旧轮抢回来
+            if tid and open_id and open_id == msg_id:
+                self._active_turn_by_thread[tid] = turn
+            return msg_id
+        # 未命中映射：只有入站 renew 打开的轮次才允许绑定，后台整理轮直接拒绝
+        if not open_id:
+            return ""
+        self._remember_msg_by_turn(turn, open_id)
         if tid:
             self._active_turn_by_thread[tid] = turn
-        return msg_id
+        return open_id
 
     def _msg_id_for_thread(self, thread_id: str) -> str:
         """正文帧用：取该线程当前活跃 turn 的消息 ID；没有则退回线程级/新建。"""
@@ -1539,11 +1584,10 @@ class HarnessMateAdapter(BasePlatformAdapter):
                 # 保留 _reply_targets：附件发送仍要靠它解析 to
                 self._queue_pending_done(chat_id, thread_id, business_payload)
             return SendResult(success=False, error="ws send failed")
-        # done 已送达：清掉本轮 turn / 消息 ID 映射（避免跨轮复用）
+        # done 已送达：清打开中的轮次；_msg_by_turn 留给同轮迟到 hook 复用原 id
         if reply_data.get("done"):
             turn = self._active_turn_by_thread.get(thread_id, "")
             if turn and self._msg_by_turn.get(turn) == message_id:
-                self._msg_by_turn.pop(turn, None)
                 self._active_turn_by_thread.pop(thread_id, None)
                 try:
                     from . import tool_trace as _tt
@@ -1708,6 +1752,8 @@ class HarnessMateAdapter(BasePlatformAdapter):
                     "payload_digest": digest,
                     "options": options,
                     "expires_in_ms": expires_in_ms,
+                    "command": command[:2000],
+                    "description": str(getattr(prompt, "description", "") or ""),
                 }
             },
         }
@@ -1820,6 +1866,380 @@ class HarnessMateAdapter(BasePlatformAdapter):
             option_id,
         )
         await self._handle_approval_decision(approval_id, option_id)
+
+    def _strip_clarify_skip_hint(self, question: str) -> str:
+        """
+        * @Author Leon-liao
+        * @Function: _strip_clarify_skip_hint(question)
+        * @Description //去掉 Hermes 给非 LOCAL 平台追加的 skip 提示行，匹配不到则原样返回
+        * @Date :2026/12/30 12:10:00
+        * @Param: question: 原始问题文本
+        * @return：去掉提示后的问题
+        """
+        text = str(question or "")
+        try:
+            from agent.i18n import t
+            hint = str(t("gateway.clarify.skip_hint") or "")
+        except Exception:
+            return text
+        if not hint:
+            return text
+        suffix = "\n" + hint
+        if text.endswith(suffix):
+            return text[: -len(suffix)]
+        return text
+
+    def _normalize_clarify_choices(self, choices) -> Tuple[List[str], Optional[int]]:
+        """
+        * @Author Leon-liao
+        * @Function: _normalize_clarify_choices(choices)
+        * @Description //去掉选项末尾 (Recommended)，并判断第 1 项是否带推荐标记；下标 1-based
+        * @Date :2026/12/30 12:35:00
+        * @Param: choices: Hermes 传入的选项列表
+        * @return：(纯文本选项, recommended 1-based 下标或 None)
+        """
+        raw_list = list(choices or [])
+        recommended = None
+        cleaned: List[str] = []
+        try:
+            from tools.clarify_tool import strip_recommended
+        except Exception:
+            strip_recommended = None
+        for index, item in enumerate(raw_list):
+            raw = str(item or "")
+            if strip_recommended is not None:
+                plain = strip_recommended(raw)
+            else:
+                plain = raw.strip()
+                if plain.casefold().endswith("(recommended)"):
+                    plain = plain[: -len("(Recommended)")].strip()
+            if index == 0 and plain != raw.strip():
+                recommended = 1
+            cleaned.append(plain)
+        return cleaned, recommended
+
+    def _clarify_timeout_ms(self) -> int:
+        """
+        * @Author Leon-liao
+        * @Function: _clarify_timeout_ms()
+        * @Description //读取 Hermes clarify 超时毫秒；<=0 表示不限时
+        * @Date :2026/12/30 12:10:00
+        * @Param: 无
+        * @return：超时毫秒，不限时返回 0
+        """
+        try:
+            from tools.clarify_gateway import get_clarify_timeout
+            seconds = int(get_clarify_timeout())
+        except Exception:
+            seconds = 90
+        if seconds <= 0:
+            return 0
+        return int(seconds * 1000)
+
+    def _clarify_multi_select(self, clarify_id: str) -> bool:
+        """
+        * @Author Leon-liao
+        * @Function: _clarify_multi_select(clarify_id)
+        * @Description //从 pending clarify 读取 multi_select
+        * @Date :2026/12/30 12:10:00
+        * @Param: clarify_id: Hermes 侧澄清 id
+        * @return：是否多选
+        """
+        try:
+            from tools.clarify_gateway import get_pending
+            entry = get_pending(clarify_id)
+            return bool(getattr(entry, "multi_select", False))
+        except Exception:
+            return False
+
+    def _find_clarify_client_id(self, hermes_clarify_id: str) -> str:
+        """
+        * @Author Leon-liao
+        * @Function: _find_clarify_client_id(hermes_clarify_id)
+        * @Description //按 Hermes clarify_id 反查平台 client_id
+        * @Date :2026/12/30 12:10:00
+        * @Param: hermes_clarify_id: Hermes 澄清 id
+        * @return：client_id；找不到返回空串
+        """
+        wanted = str(hermes_clarify_id or "").strip()
+        if not wanted:
+            return ""
+        for client_id, state in list(self._clarify_state.items()):
+            if str(state.get("clarify_id") or "") == wanted:
+                return client_id
+        return ""
+
+    async def send_clarify(
+        self,
+        chat_id,
+        question,
+        choices,
+        clarify_id,
+        session_key,
+        metadata=None,
+    ) -> SendResult:
+        """
+        * @Author Leon-liao
+        * @Function: send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
+        * @Description //有选项时发 clarify 帧；无选项或发帧失败则走基类文本兜底
+        * @Date :2026/12/30 12:10:00
+        * @Param: chat_id/question/choices/clarify_id/session_key/metadata: 与 Hermes 基类同签名
+        * @return：SendResult
+        """
+        if not choices:
+            return await super().send_clarify(
+                chat_id, question, choices, clarify_id, session_key, metadata=metadata
+            )
+
+        chat_id = str(chat_id or "").strip()
+        hermes_cid = str(clarify_id or "").strip()
+        session_key = str(session_key or "").strip()
+        metadata = metadata if isinstance(metadata, dict) else {}
+        thread_id, to_ws_session = self._resolve_target(chat_id, metadata)
+        client_id = "hermes-clarify-%s" % uuid.uuid4().hex[:12]
+        clean_choices, recommended = self._normalize_clarify_choices(choices)
+        timeout_ms = self._clarify_timeout_ms()
+        payload = {
+            "type": TYPE_REPLY,
+            "account_id": chat_id,
+            "thread_id": thread_id,
+            "bot_id": self.bot_id,
+            "data": {
+                "clarify": {
+                    "clarify_id": client_id,
+                    "question": self._strip_clarify_skip_hint(str(question or "")),
+                    "choices": clean_choices,
+                    "recommended": recommended,
+                    "multi_select": self._clarify_multi_select(hermes_cid),
+                    "timeout_ms": timeout_ms,
+                }
+            },
+        }
+        payload.update(self._room_fields(thread_id))
+
+        sent = False
+        if to_ws_session and self._ws is not None:
+            sent = await self._send_ws(to_ws_session, payload)
+        if not sent:
+            logger.warning(
+                "harness_mate 澄清帧发送失败，回退文本: chat=%s thread=%s peer=%s",
+                chat_id,
+                thread_id,
+                to_ws_session,
+            )
+            return await super().send_clarify(
+                chat_id, question, choices, clarify_id, session_key, metadata=metadata
+            )
+
+        try:
+            from tools.clarify_gateway import mark_awaiting_text
+            mark_awaiting_text(hermes_cid)
+        except Exception:
+            logger.debug("harness_mate mark_awaiting_text 失败", exc_info=True)
+
+        self._clarify_state[client_id] = {
+            "clarify_id": hermes_cid,
+            "session_key": session_key,
+            "chat_id": chat_id,
+            "thread_id": thread_id,
+            "peer": to_ws_session,
+            "timeout_ms": timeout_ms,
+            "started_at": time.monotonic(),
+        }
+        asyncio.create_task(self._poll_clarify_decision(client_id))
+        logger.info(
+            "harness_mate 已发起澄清: client_id=%s hermes_id=%s chat=%s thread=%s",
+            client_id,
+            hermes_cid,
+            chat_id,
+            thread_id,
+        )
+        return SendResult(success=True, message_id=client_id)
+
+    def _classify_clarify_close_reason(self, notice) -> str:
+        """
+        * @Author Leon-liao
+        * @Function: _classify_clarify_close_reason(notice)
+        * @Description //按 Hermes 网关 notice 分类 closed 帧 reason；认不出来默认 expired
+        * @Date :2026/12/30 12:35:00
+        * @Param: notice: 网关提示文案
+        * @return：answered / cancelled / expired
+        """
+        text = str(notice or "")
+        try:
+            from agent.i18n import t
+            cancelled = str(t("gateway.clarify.cancelled") or "")
+            expired = str(t("gateway.clarify.expired") or "")
+            answered_prefix = str(t("gateway.clarify.answered", response="") or "").rstrip()
+        except Exception:
+            return "expired"
+        if cancelled and text == cancelled:
+            return "cancelled"
+        if expired and text == expired:
+            return "expired"
+        if answered_prefix and text.startswith(answered_prefix):
+            return "answered"
+        return "expired"
+
+    async def retire_clarify_card(self, clarify_id, notice) -> None:
+        """
+        * @Author Leon-liao
+        * @Function: retire_clarify_card(clarify_id, notice)
+        * @Description //超时、取消或已答时关闭平台澄清卡，并带上 reason
+        * @Date :2026/12/30 12:35:00
+        * @Param: clarify_id: Hermes 澄清 id；notice: 网关提示文案
+        * @return：无
+        """
+        reason = self._classify_clarify_close_reason(notice)
+        client_id = self._find_clarify_client_id(str(clarify_id or ""))
+        if not client_id:
+            return
+        state = self._clarify_state.pop(client_id, None) or {}
+        peer = str(state.get("peer") or "").strip()
+        chat_id = str(state.get("chat_id") or "").strip()
+        thread_id = str(state.get("thread_id") or "").strip()
+        if not peer or self._ws is None:
+            return
+        payload = {
+            "type": TYPE_REPLY,
+            "account_id": chat_id,
+            "thread_id": thread_id,
+            "bot_id": self.bot_id,
+            "data": {
+                "clarify": {
+                    "clarify_id": client_id,
+                    "closed": True,
+                    "reason": reason,
+                }
+            },
+        }
+        payload.update(self._room_fields(thread_id))
+        try:
+            await self._send_ws(peer, payload)
+        except Exception:
+            logger.debug("harness_mate 关闭澄清卡失败 client_id=%s", client_id, exc_info=True)
+
+    def _lookup_clarify_sync(self, client_id: str) -> Dict[str, Any]:
+        """
+        * @Author Leon-liao
+        * @Function: _lookup_clarify_sync(client_id)
+        * @Description //同步请求平台澄清 lookup，强制直连绕开系统代理
+        * @Date :2026/12/30 12:35:00
+        * @Param: client_id: 插件侧澄清 id
+        * @return：lookup data 字典；失败返回空字典
+        """
+        base = str(self.api_base or "").rstrip("/")
+        if not base or not self.bot_id or not self.bot_key:
+            return {}
+        url = (
+            "%s/internal/clarifies/lookup?bot_id=%s&client_clarify_id=%s"
+            % (base, quote(self.bot_id), quote(client_id))
+        )
+        req = Request(
+            url,
+            headers={
+                "X-Bot-Id": self.bot_id,
+                "X-Bot-Key": self.bot_key,
+            },
+            method="GET",
+        )
+        try:
+            opener = build_opener(ProxyHandler({}))
+            with opener.open(req, timeout=5) as resp:
+                raw = resp.read(4096).decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw else {}
+        except Exception:
+            logger.debug("harness_mate 澄清 lookup 失败 client_id=%s", client_id, exc_info=True)
+            return {}
+        data = body.get("data") if isinstance(body, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    async def _apply_clarify_decision(
+        self,
+        client_id: str,
+        status: str,
+        answer: Any = None,
+    ) -> None:
+        """
+        * @Author Leon-liao
+        * @Function: _apply_clarify_decision(client_id, status, answer)
+        * @Description //按 lookup/push 结果解阻塞 Hermes clarify；过期/取消只清状态
+        * @Date :2026/12/30 12:10:00
+        * @Param: client_id: 插件侧 id；status: pending/answered/skipped/expired/cancelled；answer: 答案
+        * @return：无
+        """
+        status_key = str(status or "").strip().lower()
+        if status_key in ("", "pending", "null", "none"):
+            return
+        state = self._clarify_state.get(client_id)
+        if not state:
+            return
+        if status_key in ("expired", "cancelled"):
+            self._clarify_state.pop(client_id, None)
+            return
+        if status_key not in ("answered", "skipped"):
+            return
+        state = self._clarify_state.pop(client_id, None)
+        if not state:
+            return
+        hermes_cid = str(state.get("clarify_id") or "").strip()
+        if not hermes_cid:
+            return
+        try:
+            from tools.clarify_gateway import SKIPPED, resolve_gateway_clarify
+            if status_key == "skipped":
+                resolve_gateway_clarify(hermes_cid, SKIPPED)
+            else:
+                resolve_gateway_clarify(hermes_cid, "" if answer is None else str(answer))
+        except Exception:
+            logger.exception("harness_mate 回调 resolve_gateway_clarify 失败: id=%s", hermes_cid)
+
+    async def _poll_clarify_decision(self, client_id: str) -> None:
+        """
+        * @Author Leon-liao
+        * @Function: _poll_clarify_decision(client_id)
+        * @Description //发帧后每秒轮询平台 lookup，直到有决策、超时或状态被清；超时先清本地状态
+        * @Date :2026/12/30 12:35:00
+        * @Param: client_id: 插件侧澄清 id
+        * @return：无
+        """
+        while True:
+            state = self._clarify_state.get(client_id)
+            if not state:
+                return
+            timeout_ms = int(state.get("timeout_ms") or 0)
+            started_at = float(state.get("started_at") or 0)
+            if timeout_ms > 0 and (time.monotonic() - started_at) * 1000 >= timeout_ms:
+                self._clarify_state.pop(client_id, None)
+                return
+            data = await asyncio.to_thread(self._lookup_clarify_sync, client_id)
+            status = str((data or {}).get("status") or "").strip().lower()
+            if status and status != "pending":
+                await self._apply_clarify_decision(client_id, status, (data or {}).get("answer"))
+                return
+            await asyncio.sleep(1)
+
+    async def _on_clarify_result(self, data: Dict[str, Any]) -> None:
+        """
+        * @Author Leon-liao
+        * @Function: _on_clarify_result(data)
+        * @Description //处理平台下行 clarify_result 推送
+        * @Date :2026/12/30 12:10:00
+        * @Param: data: 网关下发业务负载
+        * @return：无
+        """
+        result = data.get("clarify_result")
+        if not isinstance(result, dict):
+            result = data
+        client_id = str(result.get("clarify_id") or "").strip()
+        if not client_id:
+            logger.debug("harness_mate 澄清决策帧缺少 clarify_id，已忽略")
+            return
+        await self._apply_clarify_decision(
+            client_id,
+            str(result.get("status") or ""),
+            result.get("answer"),
+        )
 
     def _pending_done_dir(self) -> str:
         """插件目录下的 pending_done 目录路径。"""
@@ -2665,6 +3085,132 @@ def _is_tool_hint_text(text: str, *, has_tool_events: bool) -> bool:
     return _has_tool_hint_action(t)
 
 
+# Hermes 会话键里的群线程：…:room:<uuid>
+_HM_ROOM_IN_SESSION_RE = re.compile(
+    r":room:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+# 私聊会话键：…:harness_mate:dm:<chat_id>:<thread_file_id>
+_HM_DM_SESSION_RE = re.compile(r":harness_mate:dm:[^:]+:([^:]+)$")
+
+
+def _thread_from_session_id(session_id: Any) -> str:
+    """
+    * @Author Leon-liao
+    * @Function: _thread_from_session_id(session_id)
+    * @Description //从 Hermes 会话键解析 HarnessMate 线程；解析不到返回空串，宁可不发也不串群
+    * @Date :2026/12/27 20:19:23
+    * @Param: session_id: Hermes session_id / gateway session_key
+    * @return：room:<uuid> 或私聊 thread_file_id；无法解析时返回空串
+    """
+    raw = str(session_id or "").strip()
+    if not raw:
+        return ""
+    room_match = _HM_ROOM_IN_SESSION_RE.search(raw)
+    if room_match:
+        return "room:" + room_match.group(1)
+    dm_match = _HM_DM_SESSION_RE.search(raw)
+    if dm_match:
+        thread_file_id = str(dm_match.group(1) or "").strip()
+        if thread_file_id and thread_file_id != "room":
+            return thread_file_id
+    return ""
+
+
+def _hermes_home_dir() -> str:
+    """
+    * @Author Leon-liao
+    * @Function: _hermes_home_dir()
+    * @Description //返回 Hermes 家目录，优先 HERMES_HOME
+    * @Date :2026/12/27 20:19:23
+    * @Param: 无
+    * @return：Hermes 家目录绝对路径
+    """
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    return os.path.expanduser("~/.hermes")
+
+
+def _gateway_session_key_for_session_id(session_id: Any) -> str:
+    """
+    * @Author Leon-liao
+    * @Function: _gateway_session_key_for_session_id(session_id)
+    * @Description //Hermes hook 传入的是物理 session_id，反查 gateway session_key（含 room/thread）
+    * @Date :2026/12/27 20:19:23
+    * @Param: session_id: Hermes 物理会话 ID，或已经是 gateway session_key
+    * @return：gateway session_key；查不到返回空串
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    if _thread_from_session_id(sid):
+        return sid
+    home = _hermes_home_dir()
+    db_path = os.path.join(home, "state.db")
+    if os.path.isfile(db_path):
+        try:
+            con = sqlite3.connect(db_path, timeout=0.2)
+            try:
+                con.execute("PRAGMA query_only=ON")
+                rows = con.execute(
+                    "SELECT session_key, entry_json FROM gateway_routing"
+                ).fetchall()
+            finally:
+                con.close()
+            for key, raw in rows:
+                try:
+                    entry = json.loads(raw or "{}")
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                current = str(entry.get("session_id") or "").strip()
+                prev = str(entry.get("prev_session_id") or "").strip()
+                if sid == current or (prev and sid == prev):
+                    return str(key or entry.get("session_key") or "").strip()
+        except Exception:
+            logger.debug("harness_mate 反查 gateway_routing 失败", exc_info=True)
+    sessions_path = os.path.join(home, "sessions", "sessions.json")
+    if os.path.isfile(sessions_path):
+        try:
+            with open(sessions_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                for key, entry in data.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    current = str(entry.get("session_id") or "").strip()
+                    prev = str(entry.get("prev_session_id") or "").strip()
+                    if sid == current or (prev and sid == prev):
+                        return str(key or entry.get("session_key") or "").strip()
+        except Exception:
+            logger.debug("harness_mate 反查 sessions.json 失败", exc_info=True)
+    return ""
+
+
+def _resolve_hook_thread_id(kwargs: Dict[str, Any], turn_id: str, tool_trace_mod: Any) -> str:
+    """
+    * @Author Leon-liao
+    * @Function: _resolve_hook_thread_id(kwargs, turn_id, tool_trace_mod)
+    * @Description //hook 归属线程：先解析 session_id，再按 turn 反查；解析不到返回空串
+    * @Date :2026/12/27 20:19:23
+    * @Param: kwargs: hook 关键字参数；turn_id: 本轮 turn；tool_trace_mod: tool_trace 模块
+    * @return：thread_id；无法确认归属时返回空串
+    """
+    session_id = ""
+    if isinstance(kwargs, dict):
+        session_id = kwargs.get("session_id")
+    thread_id = _thread_from_session_id(session_id)
+    if not thread_id:
+        thread_id = _thread_from_session_id(
+            _gateway_session_key_for_session_id(session_id)
+        )
+    if not thread_id and tool_trace_mod is not None:
+        thread_id = str(tool_trace_mod.thread_of_turn(turn_id) or "").strip()
+    return str(thread_id or "").strip()
+
+
 def _hm_hook_pre_tool_call(tool_name=None, args=None, tool_call_id=None, **kwargs):
     """官方 pre_tool_call hook：工具开始执行（在 agent 进程内触发，跨进程可靠）。
 
@@ -2674,12 +3220,22 @@ def _hm_hook_pre_tool_call(tool_name=None, args=None, tool_call_id=None, **kwarg
     try:
         from . import tool_trace as _tt
         turn_id = str(kwargs.get("turn_id") or "").strip()
-        thread_id = _tt.thread_of_turn(turn_id) or _tt.current_thread()
-        if thread_id:
-            _tt.set_thread(thread_id)
+        thread_id = _resolve_hook_thread_id(kwargs, turn_id, _tt)
+        if not thread_id:
+            logger.info("harness_mate hook pre_tool_call skip: unresolved thread")
+            return None
+        _tt.set_thread(thread_id)
+        _tt.bind_turn(thread_id, turn_id)
         inst = _HM_INSTANCE
         if inst is not None:
-            inst._bind_turn(thread_id, turn_id)
+            bound = inst._bind_turn(thread_id, turn_id)
+            if not bound:
+                logger.info(
+                    "harness_mate hook pre_tool_call skip: no open reply turn tid=%s turn=%s",
+                    thread_id,
+                    turn_id,
+                )
+                return None
         if turn_id:
             _tt.set_turn(turn_id, thread_id)
         # call_id 取 payload 里的 id；缺失时生成并压入本 thread 桶，供 post 配对
@@ -2703,12 +3259,22 @@ def _hm_hook_post_tool_call(tool_name=None, args=None, tool_call_id=None, result
     try:
         from . import tool_trace as _tt
         turn_id = str(kwargs.get("turn_id") or "").strip()
-        thread_id = _tt.thread_of_turn(turn_id) or _tt.current_thread()
-        if thread_id:
-            _tt.set_thread(thread_id)
+        thread_id = _resolve_hook_thread_id(kwargs, turn_id, _tt)
+        if not thread_id:
+            logger.info("harness_mate hook post_tool_call skip: unresolved thread")
+            return None
+        _tt.set_thread(thread_id)
+        _tt.bind_turn(thread_id, turn_id)
         inst = _HM_INSTANCE
         if inst is not None:
-            inst._bind_turn(thread_id, turn_id)
+            bound = inst._bind_turn(thread_id, turn_id)
+            if not bound:
+                logger.info(
+                    "harness_mate hook post_tool_call skip: no open reply turn tid=%s turn=%s",
+                    thread_id,
+                    turn_id,
+                )
+                return None
         if turn_id:
             _tt.set_turn(turn_id, thread_id)
         # is_error：优先 kwargs；否则 result 为异常或带 error 字段视为失败（勿写死 False）
